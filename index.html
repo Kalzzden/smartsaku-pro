@@ -1062,8 +1062,8 @@
         <label class="flex items-start gap-2.5 p-2.5 rounded-md bg-[#151f32] border border-slate-800 cursor-pointer select-none">
           <input id="sync-autosync-toggle" type="checkbox" checked class="mt-0.5 w-4 h-4 rounded border-slate-600 bg-[#0b1220] text-emerald-500 focus:ring-emerald-500" />
           <div class="text-xs">
-            <div class="font-medium text-white">Kirim Otomatis ke Cloud (Auto-Sync)</div>
-            <div class="text-[11px] text-slate-400">Setiap perubahan transaksi, saldo, budget, atau wishlist otomatis dikirim ke Google Sheet setelah 1,5 detik.</div>
+            <div class="font-medium text-white">Auto-Sync Otomatis (Kirim &amp; Ambil Otomatis)</div>
+            <div class="text-[11px] text-slate-400">Perubahan lokal otomatis dikirim ke Google Sheet (1,5 detik), dan data terbaru otomatis diambil saat aplikasi dibuka atau tab kembali aktif.</div>
           </div>
         </label>
 
@@ -1588,6 +1588,9 @@ function doPost(e) {
       session: { loggedIn: false, username: "", remember: true },
       webhookUrl: "",
       autoSync: true,
+      localUpdatedAt: "",
+      lastSyncedUpdatedAt: "",
+      hasUnsyncedChanges: false,
       syncStatus: { state: "idle", message: "Belum pernah sinkronisasi", lastSyncAt: null },
       activeTab: "dashboard",
       quickAddMode: "expense",
@@ -1609,10 +1612,19 @@ function doPost(e) {
     // =========================================================================
     // PERSISTENCE FUNCTIONS
     // =========================================================================
-    function persistAccount(options = { skipAutoSync: false }) {
+    function persistAccount(options = { skipAutoSync: false, keepSyncMeta: false }) {
+      if (!options || !options.keepSyncMeta) {
+        state.localUpdatedAt = new Date().toISOString();
+        state.hasUnsyncedChanges = true;
+      }
       const payload = {
         auth: state.auth,
-        data: state.data
+        data: state.data,
+        meta: {
+          localUpdatedAt: state.localUpdatedAt,
+          lastSyncedUpdatedAt: state.lastSyncedUpdatedAt,
+          hasUnsyncedChanges: state.hasUnsyncedChanges
+        }
       };
       SafeStorage.setItem(STORAGE_KEYS.ACCOUNT, JSON.stringify(payload), { useCookie: false });
       if (!options || !options.skipAutoSync) {
@@ -1665,6 +1677,11 @@ function doPost(e) {
               pin: String(parsedAcc.auth.pin || "")
             };
           }
+          if (parsedAcc && parsedAcc.meta) {
+            state.localUpdatedAt = String(parsedAcc.meta.localUpdatedAt || "");
+            state.lastSyncedUpdatedAt = String(parsedAcc.meta.lastSyncedUpdatedAt || "");
+            state.hasUnsyncedChanges = Boolean(parsedAcc.meta.hasUnsyncedChanges);
+          }
           state.data = normalizeAccountData(parsedAcc.data);
         } catch (e) {
           state.data = createEmptyAccountData();
@@ -1672,7 +1689,7 @@ function doPost(e) {
       } else if (DEFAULT_USERNAME && DEFAULT_PIN) {
         state.auth = { username: DEFAULT_USERNAME, pin: DEFAULT_PIN };
         state.data = createEmptyAccountData();
-        persistAccount({ skipAutoSync: true });
+        persistAccount({ skipAutoSync: true, keepSyncMeta: true });
       }
 
       state.allocationDraft = { ...state.data.allocations };
@@ -2351,8 +2368,23 @@ function doPost(e) {
 
     let autoPushTimer = null;
     let isCloudPushing = false;
+    let isCloudPulling = false;
     let hasPendingAutoPush = false;
     let lastAutoPushErrored = false;
+    let lastAutoPullAt = 0;
+
+    function hasMeaningfulLocalData() {
+      const d = state.data;
+      return Boolean(
+        parseNominal(d.monthlyBudget) > 0 ||
+        d.transactions.length > 0 ||
+        d.wishlists.length > 0 ||
+        d.debts.length > 0 ||
+        d.bills.length > 0 ||
+        d.wallets.length !== 3 ||
+        d.wallets.some((w) => parseNominal(w.initialBalance) > 0 || w.balance !== 0)
+      );
+    }
 
     function scheduleAutoCloudPush(delayMs = 1500) {
       if (!state.session.loggedIn || !state.autoSync) return;
@@ -2432,6 +2464,12 @@ function doPost(e) {
           throw new Error(json.error || `HTTP ${res.status}`);
         }
         lastAutoPushErrored = false;
+        const serverTs = String(json.updatedAt || new Date().toISOString());
+        state.lastSyncedUpdatedAt = serverTs;
+        state.localUpdatedAt = serverTs;
+        state.hasUnsyncedChanges = false;
+        persistAccount({ skipAutoSync: true, keepSyncMeta: true });
+
         const ts = new Date().toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
         state.syncStatus = {
           state: "success",
@@ -2458,25 +2496,46 @@ function doPost(e) {
       }
     }
 
-    async function cloudPull({ usernameOverride = "", pinOverride = "", urlOverride = "", loginAfterPull = false, remember = true } = {}) {
+    async function cloudPull({
+      usernameOverride = "",
+      pinOverride = "",
+      urlOverride = "",
+      loginAfterPull = false,
+      remember = true,
+      silent = false,
+      autoIfNewer = false
+    } = {}) {
       const url = (urlOverride || state.webhookUrl || "").trim();
       const targetUser = (usernameOverride || state.auth.username || "").trim();
       if (!url) {
-        showToast("URL Webhook Apps Script belum diisi.", "warning");
+        if (!silent) showToast("URL Webhook Apps Script belum diisi.", "warning");
         return false;
       }
       if (url.endsWith("/dev")) {
-        showToast("Gunakan URL deployment /exec (bukan URL /dev) dengan akses Anyone.", "warning");
+        if (!silent) showToast("Gunakan URL deployment /exec (bukan URL /dev) dengan akses Anyone.", "warning");
         return false;
       }
       if (!targetUser) {
-        showToast("Masukkan Username untuk mengambil data dari Cloud.", "warning");
+        if (!silent) showToast("Masukkan Username untuk mengambil data dari Cloud.", "warning");
+        return false;
+      }
+
+      if (autoIfNewer && (isCloudPulling || isCloudPushing || autoPushTimer)) {
+        return false;
+      }
+      if (autoIfNewer && state.hasUnsyncedChanges) {
+        scheduleAutoCloudPush(300);
         return false;
       }
 
       if (urlOverride) persistWebhookUrl(urlOverride);
 
-      state.syncStatus = { state: "loading", message: "Mengambil data dari Cloud...", lastSyncAt: state.syncStatus.lastSyncAt };
+      isCloudPulling = true;
+      state.syncStatus = {
+        state: "loading",
+        message: silent ? "Memeriksa pembaruan Cloud..." : "Mengambil data dari Cloud...",
+        lastSyncAt: state.syncStatus.lastSyncAt
+      };
       renderSyncIndicators();
 
       try {
@@ -2494,8 +2553,18 @@ function doPost(e) {
         } catch (e) {
           throw new Error("Respons server bukan JSON valid.");
         }
+
         if (!res.ok || !json.ok) {
-          throw new Error(json.error || `HTTP ${res.status}`);
+          if (autoIfNewer && json && String(json.error || "").includes("tidak ditemukan")) {
+            if (hasMeaningfulLocalData()) {
+              scheduleAutoCloudPush(300);
+            } else {
+              state.syncStatus = { state: "idle", message: "Siap disinkronkan", lastSyncAt: state.syncStatus.lastSyncAt };
+              renderSyncIndicators();
+            }
+            return false;
+          }
+          throw new Error((json && json.error) || `HTTP ${res.status}`);
         }
 
         if (loginAfterPull) {
@@ -2507,21 +2576,68 @@ function doPost(e) {
           persistSession(remember);
         }
 
+        const cloudUpdatedAt = String(json.updatedAt || "");
+        const ts = new Date().toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+
+        if (autoIfNewer && !loginAfterPull) {
+          if (state.lastSyncedUpdatedAt && cloudUpdatedAt && cloudUpdatedAt === state.lastSyncedUpdatedAt) {
+            state.syncStatus = { state: "success", message: `Tersinkron pukul ${ts}`, lastSyncAt: new Date().toISOString() };
+            renderSyncIndicators();
+            return false;
+          }
+          if (!state.lastSyncedUpdatedAt && hasMeaningfulLocalData() && state.localUpdatedAt) {
+            const cloudMs = Date.parse(cloudUpdatedAt || "0");
+            const localMs = Date.parse(state.localUpdatedAt || "0");
+            if (Number.isFinite(localMs) && (!Number.isFinite(cloudMs) || localMs > cloudMs)) {
+              scheduleAutoCloudPush(300);
+              return false;
+            }
+          }
+        }
+
         state.data = normalizeAccountData(json.data);
         state.allocationDraft = { ...state.data.allocations };
-        persistAccount({ skipAutoSync: true });
+        state.lastSyncedUpdatedAt = cloudUpdatedAt || new Date().toISOString();
+        state.localUpdatedAt = state.lastSyncedUpdatedAt;
+        state.hasUnsyncedChanges = false;
+        persistAccount({ skipAutoSync: true, keepSyncMeta: true });
 
-        const ts = new Date().toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-        state.syncStatus = { state: "success", message: `Diambil dari Cloud pukul ${ts}`, lastSyncAt: new Date().toISOString() };
+        state.syncStatus = {
+          state: "success",
+          message: silent ? `Auto-pull pukul ${ts}` : `Diambil dari Cloud pukul ${ts}`,
+          lastSyncAt: new Date().toISOString()
+        };
         renderAll();
-        showToast("Data berhasil diambil dan dipulihkan dari Cloud!", "success");
+        if (!silent) {
+          showToast("Data berhasil diambil dan dipulihkan dari Cloud!", "success");
+        } else {
+          showToast("Data terbaru dari Cloud berhasil dimuat otomatis.", "info");
+        }
         return true;
       } catch (err) {
         state.syncStatus = { state: "error", message: `Gagal ambil: ${err.message}`, lastSyncAt: state.syncStatus.lastSyncAt };
         renderSyncIndicators();
-        showToast(`Gagal ambil dari Cloud: ${err.message}`, "error");
+        if (!silent) {
+          showToast(`Gagal ambil dari Cloud: ${err.message}`, "error");
+        }
         return false;
+      } finally {
+        isCloudPulling = false;
       }
+    }
+
+    function autoCloudSyncOnResume(force = false) {
+      if (!state.session.loggedIn || !state.autoSync) return;
+      const url = (state.webhookUrl || "").trim();
+      if (!url || url.endsWith("/dev")) return;
+      if (state.hasUnsyncedChanges || autoPushTimer) {
+        scheduleAutoCloudPush(300);
+        return;
+      }
+      const nowMs = Date.now();
+      if (!force && nowMs - lastAutoPullAt < 20000) return;
+      lastAutoPullAt = nowMs;
+      cloudPull({ silent: true, autoIfNewer: true });
     }
 
     // =========================================================================
@@ -3614,17 +3730,30 @@ function doPost(e) {
         });
       });
 
-      loginForm.addEventListener("submit", (e) => {
+      loginForm.addEventListener("submit", async (e) => {
         e.preventDefault();
         const username = document.getElementById("login-username").value.trim();
         const pin = document.getElementById("login-pin").value;
         const remember = document.getElementById("login-remember").checked;
+        const urlOpt = document.getElementById("login-webhook-url").value.trim();
+        if (urlOpt) persistWebhookUrl(urlOpt);
 
         if (!username || !pin) {
           showToast("Username dan PIN wajib diisi.", "warning");
           return;
         }
         if (!state.auth.username) {
+          const activeUrl = (urlOpt || state.webhookUrl || "").trim();
+          if (activeUrl && !activeUrl.endsWith("/dev")) {
+            await cloudPull({
+              usernameOverride: username,
+              pinOverride: pin,
+              urlOverride: activeUrl,
+              loginAfterPull: true,
+              remember
+            });
+            return;
+          }
           showToast("Belum ada akun terdaftar di perangkat ini. Silakan daftar baru atau pulihkan via Kode Akun / Cloud.", "error");
           return;
         }
@@ -3632,13 +3761,12 @@ function doPost(e) {
           showToast("Username atau PIN tidak cocok.", "error");
           return;
         }
-        const urlOpt = document.getElementById("login-webhook-url").value.trim();
-        if (urlOpt) persistWebhookUrl(urlOpt);
 
         state.session = { loggedIn: true, username, remember };
         persistSession(remember);
         renderAll();
         showToast(`Selamat datang kembali, ${username}!`, "success");
+        autoCloudSyncOnResume(true);
       });
 
       regForm.addEventListener("submit", (e) => {
@@ -4405,9 +4533,9 @@ function doPost(e) {
 
       document.getElementById("sync-autosync-toggle").addEventListener("change", (e) => {
         persistAutoSync(e.target.checked);
-        showToast(state.autoSync ? "Auto-Sync ke Cloud diaktifkan." : "Auto-Sync ke Cloud dimatikan.", "info");
+        showToast(state.autoSync ? "Auto-Sync (Kirim & Ambil Otomatis) diaktifkan." : "Auto-Sync Cloud dimatikan.", "info");
         if (state.autoSync && state.webhookUrl && !state.webhookUrl.endsWith("/dev")) {
-          scheduleAutoCloudPush(300);
+          autoCloudSyncOnResume(true);
         }
       });
 
@@ -4420,14 +4548,18 @@ function doPost(e) {
         }
         showToast(url ? "URL Webhook tersimpan permanen (localStorage + Cookie 365 hari)." : "URL Webhook dikosongkan.", "success");
         if (url && state.autoSync) {
-          scheduleAutoCloudPush(300);
+          autoCloudSyncOnResume(true);
         }
       });
 
       if (typeof document.addEventListener === "function") {
         document.addEventListener("visibilitychange", () => {
-          if (document.visibilityState === "hidden" && autoPushTimer && state.session.loggedIn && state.autoSync) {
-            cloudPush({ silent: true, keepalive: true });
+          if (document.visibilityState === "hidden") {
+            if (autoPushTimer && state.session.loggedIn && state.autoSync) {
+              cloudPush({ silent: true, keepalive: true });
+            }
+          } else if (document.visibilityState === "visible") {
+            autoCloudSyncOnResume(false);
           }
         });
       }
@@ -4437,6 +4569,14 @@ function doPost(e) {
             cloudPush({ silent: true, keepalive: true });
           }
         });
+        window.addEventListener("focus", () => {
+          autoCloudSyncOnResume(false);
+        });
+        setInterval(() => {
+          if (typeof document !== "undefined" && document.visibilityState === "visible") {
+            autoCloudSyncOnResume(false);
+          }
+        }, 60000);
       }
 
       document.getElementById("btn-cloud-push").addEventListener("click", () => {
@@ -4553,6 +4693,9 @@ function doPost(e) {
       loadPersistedState();
       initEventListeners();
       renderAll();
+      if (state.session.loggedIn) {
+        autoCloudSyncOnResume(true);
+      }
     });
   </script>
 </body>
