@@ -285,6 +285,7 @@
             class="py-1.5 px-2.5 sm:px-3 rounded-lg bg-slate-800/80 hover:bg-slate-800 border border-slate-700/80 text-slate-200 text-xs font-medium flex items-center gap-1.5 transition">
             <svg class="w-3.5 h-3.5 text-sky-400" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
             <span class="sm-inline">Sync</span>
+            <span id="top-sync-dot" class="w-1.5 h-1.5 rounded-full bg-slate-500"></span>
           </button>
           <button id="btn-top-logout" type="button" title="Logout"
             class="lg:hidden py-1.5 px-2.5 rounded-lg bg-slate-800/80 hover:bg-rose-500/15 border border-slate-700/80 text-slate-300 hover:text-rose-300 text-xs font-medium transition">
@@ -1058,6 +1059,14 @@
           <p class="text-[11px] text-slate-400">Tersimpan permanen di browser &amp; cookie (tidak terhapus saat Logout).</p>
         </div>
 
+        <label class="flex items-start gap-2.5 p-2.5 rounded-md bg-[#151f32] border border-slate-800 cursor-pointer select-none">
+          <input id="sync-autosync-toggle" type="checkbox" checked class="mt-0.5 w-4 h-4 rounded border-slate-600 bg-[#0b1220] text-emerald-500 focus:ring-emerald-500" />
+          <div class="text-xs">
+            <div class="font-medium text-white">Kirim Otomatis ke Cloud (Auto-Sync)</div>
+            <div class="text-[11px] text-slate-400">Setiap perubahan transaksi, saldo, budget, atau wishlist otomatis dikirim ke Google Sheet setelah 1,5 detik.</div>
+          </div>
+        </label>
+
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
           <button id="btn-cloud-push" type="button"
             class="py-2 px-3 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium transition">
@@ -1164,7 +1173,8 @@
     const STORAGE_KEYS = {
       ACCOUNT: "smartsaku_pro_account_v1",
       SESSION: "smartsaku_pro_session_v1",
-      WEBHOOK: "smartsaku_pro_webhook_v1"
+      WEBHOOK: "smartsaku_pro_webhook_v1",
+      AUTOSYNC: "smartsaku_pro_autosync_v1"
     };
 
     const SafeStorage = (() => {
@@ -1577,6 +1587,7 @@ function doPost(e) {
       auth: { username: "", pin: "" },
       session: { loggedIn: false, username: "", remember: true },
       webhookUrl: "",
+      autoSync: true,
       syncStatus: { state: "idle", message: "Belum pernah sinkronisasi", lastSyncAt: null },
       activeTab: "dashboard",
       quickAddMode: "expense",
@@ -1598,17 +1609,25 @@ function doPost(e) {
     // =========================================================================
     // PERSISTENCE FUNCTIONS
     // =========================================================================
-    function persistAccount() {
+    function persistAccount(options = { skipAutoSync: false }) {
       const payload = {
         auth: state.auth,
         data: state.data
       };
       SafeStorage.setItem(STORAGE_KEYS.ACCOUNT, JSON.stringify(payload), { useCookie: false });
+      if (!options || !options.skipAutoSync) {
+        scheduleAutoCloudPush();
+      }
     }
 
     function persistWebhookUrl(url) {
       state.webhookUrl = String(url || "").trim();
       SafeStorage.setItem(STORAGE_KEYS.WEBHOOK, state.webhookUrl, { useCookie: true, cookieDays: 365 });
+    }
+
+    function persistAutoSync(enabled) {
+      state.autoSync = Boolean(enabled);
+      SafeStorage.setItem(STORAGE_KEYS.AUTOSYNC, state.autoSync ? "true" : "false", { useCookie: true, cookieDays: 365 });
     }
 
     function persistSession(remember) {
@@ -1625,6 +1644,9 @@ function doPost(e) {
     }
 
     function loadPersistedState() {
+      const savedAutoSync = SafeStorage.getItem(STORAGE_KEYS.AUTOSYNC, { checkCookie: true });
+      state.autoSync = savedAutoSync === "false" ? false : true;
+
       const savedWebhook = SafeStorage.getItem(STORAGE_KEYS.WEBHOOK, { checkCookie: true });
       if (savedWebhook !== null && savedWebhook !== "") {
         state.webhookUrl = savedWebhook;
@@ -1650,7 +1672,7 @@ function doPost(e) {
       } else if (DEFAULT_USERNAME && DEFAULT_PIN) {
         state.auth = { username: DEFAULT_USERNAME, pin: DEFAULT_PIN };
         state.data = createEmptyAccountData();
-        persistAccount();
+        persistAccount({ skipAutoSync: true });
       }
 
       state.allocationDraft = { ...state.data.allocations };
@@ -2327,17 +2349,60 @@ function doPost(e) {
       }
     }
 
-    async function cloudPush() {
+    let autoPushTimer = null;
+    let isCloudPushing = false;
+    let hasPendingAutoPush = false;
+    let lastAutoPushErrored = false;
+
+    function scheduleAutoCloudPush(delayMs = 1500) {
+      if (!state.session.loggedIn || !state.autoSync) return;
+      const url = (state.webhookUrl || "").trim();
+      if (!url || url.endsWith("/dev")) return;
+
+      if (autoPushTimer) clearTimeout(autoPushTimer);
+      state.syncStatus = {
+        state: "loading",
+        message: "Menunggu kirim otomatis...",
+        lastSyncAt: state.syncStatus.lastSyncAt
+      };
+      renderSyncIndicators();
+
+      autoPushTimer = setTimeout(() => {
+        autoPushTimer = null;
+        cloudPush({ silent: true });
+      }, delayMs);
+    }
+
+    async function cloudPush({ silent = false, keepalive = false } = {}) {
       const url = (state.webhookUrl || "").trim();
       if (!url) {
-        showToast("Masukkan dan simpan URL Webhook Apps Script terlebih dahulu.", "warning");
-        return;
+        if (!silent) showToast("Masukkan dan simpan URL Webhook Apps Script terlebih dahulu.", "warning");
+        return false;
       }
       if (url.endsWith("/dev")) {
-        showToast("Gunakan URL deployment /exec (bukan URL /dev) dengan akses Anyone.", "warning");
-        return;
+        if (!silent) showToast("Gunakan URL deployment /exec (bukan URL /dev) dengan akses Anyone.", "warning");
+        return false;
       }
-      state.syncStatus = { state: "loading", message: "Mengirim data ke Cloud...", lastSyncAt: state.syncStatus.lastSyncAt };
+      if (!state.session.loggedIn || !state.auth.username) {
+        return false;
+      }
+
+      if (autoPushTimer) {
+        clearTimeout(autoPushTimer);
+        autoPushTimer = null;
+      }
+
+      if (isCloudPushing) {
+        hasPendingAutoPush = true;
+        return false;
+      }
+
+      isCloudPushing = true;
+      state.syncStatus = {
+        state: "loading",
+        message: silent ? "Auto-sync ke Cloud..." : "Mengirim data ke Cloud...",
+        lastSyncAt: state.syncStatus.lastSyncAt
+      };
       renderSyncIndicators();
 
       try {
@@ -2346,12 +2411,16 @@ function doPost(e) {
           pin: state.auth.pin,
           data: state.data
         });
-        const res = await fetch(url, {
+        const fetchOpts = {
           method: "POST",
           headers: { "Content-Type": "text/plain;charset=utf-8" },
           redirect: "follow",
           body
-        });
+        };
+        if (keepalive && body.length < 60000) {
+          fetchOpts.keepalive = true;
+        }
+        const res = await fetch(url, fetchOpts);
         const text = await res.text();
         let json;
         try {
@@ -2362,14 +2431,30 @@ function doPost(e) {
         if (!res.ok || !json.ok) {
           throw new Error(json.error || `HTTP ${res.status}`);
         }
+        lastAutoPushErrored = false;
         const ts = new Date().toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-        state.syncStatus = { state: "success", message: `Terkirim ke Cloud pukul ${ts}`, lastSyncAt: new Date().toISOString() };
+        state.syncStatus = {
+          state: "success",
+          message: silent ? `Auto-sync pukul ${ts}` : `Terkirim ke Cloud pukul ${ts}`,
+          lastSyncAt: new Date().toISOString()
+        };
         renderSyncIndicators();
-        showToast("Data berhasil dikirim ke Cloud (Google Apps Script)!", "success");
+        if (!silent) showToast("Data berhasil dikirim ke Cloud (Google Apps Script)!", "success");
+        return true;
       } catch (err) {
         state.syncStatus = { state: "error", message: `Gagal kirim: ${err.message}`, lastSyncAt: state.syncStatus.lastSyncAt };
         renderSyncIndicators();
-        showToast(`Gagal kirim ke Cloud: ${err.message}`, "error");
+        if (!silent || !lastAutoPushErrored) {
+          showToast(`Gagal kirim ke Cloud: ${err.message}`, "error");
+        }
+        if (silent) lastAutoPushErrored = true;
+        return false;
+      } finally {
+        isCloudPushing = false;
+        if (hasPendingAutoPush) {
+          hasPendingAutoPush = false;
+          scheduleAutoCloudPush(400);
+        }
       }
     }
 
@@ -2424,7 +2509,7 @@ function doPost(e) {
 
         state.data = normalizeAccountData(json.data);
         state.allocationDraft = { ...state.data.allocations };
-        persistAccount();
+        persistAccount({ skipAutoSync: true });
 
         const ts = new Date().toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
         state.syncStatus = { state: "success", message: `Diambil dari Cloud pukul ${ts}`, lastSyncAt: new Date().toISOString() };
@@ -2444,6 +2529,7 @@ function doPost(e) {
     // =========================================================================
     function renderSyncIndicators() {
       const dot = document.getElementById("sidebar-sync-dot");
+      const topDot = document.getElementById("top-sync-dot");
       const txt = document.getElementById("sidebar-sync-text");
       const badge = document.getElementById("modal-sync-badge");
       const detail = document.getElementById("modal-sync-status-detail");
@@ -2463,6 +2549,7 @@ function doPost(e) {
         st.state === "error" ? "bg-rose-500/20 text-rose-300" : "bg-slate-800 text-slate-300";
 
       if (dot) dot.className = `w-2 h-2 rounded-full ${dotClass}`;
+      if (topDot) topDot.className = `w-1.5 h-1.5 rounded-full ${dotClass}`;
       if (txt) txt.textContent = st.message;
       if (badge) {
         badge.textContent = badgeText;
@@ -3592,6 +3679,13 @@ function doPost(e) {
           confirmText: "Ya, Logout",
           danger: false,
           onConfirm: () => {
+            if (autoPushTimer && state.autoSync && state.webhookUrl && !state.webhookUrl.endsWith("/dev")) {
+              cloudPush({ silent: true, keepalive: true });
+            }
+            if (autoPushTimer) {
+              clearTimeout(autoPushTimer);
+              autoPushTimer = null;
+            }
             state.session.loggedIn = false;
             SafeStorage.removeItem(STORAGE_KEYS.SESSION, { removeCookie: true });
             renderAll();
@@ -4298,6 +4392,7 @@ function doPost(e) {
       // Sync Modal & Token Modal & GAS Modal
       function openSyncModal() {
         document.getElementById("sync-webhook-input").value = state.webhookUrl || "";
+        document.getElementById("sync-autosync-toggle").checked = Boolean(state.autoSync);
         renderSyncIndicators();
         document.getElementById("sync-modal").classList.remove("hidden");
       }
@@ -4308,11 +4403,41 @@ function doPost(e) {
       document.getElementById("btn-top-sync").addEventListener("click", openSyncModal);
       document.getElementById("sync-modal-close").addEventListener("click", closeSyncModal);
 
+      document.getElementById("sync-autosync-toggle").addEventListener("change", (e) => {
+        persistAutoSync(e.target.checked);
+        showToast(state.autoSync ? "Auto-Sync ke Cloud diaktifkan." : "Auto-Sync ke Cloud dimatikan.", "info");
+        if (state.autoSync && state.webhookUrl && !state.webhookUrl.endsWith("/dev")) {
+          scheduleAutoCloudPush(300);
+        }
+      });
+
       document.getElementById("btn-save-webhook").addEventListener("click", () => {
         const url = document.getElementById("sync-webhook-input").value.trim();
         persistWebhookUrl(url);
+        if (url && url.endsWith("/dev")) {
+          showToast("URL tersimpan, tapi gunakan URL deployment /exec (bukan /dev) agar Cloud Sync berfungsi.", "warning");
+          return;
+        }
         showToast(url ? "URL Webhook tersimpan permanen (localStorage + Cookie 365 hari)." : "URL Webhook dikosongkan.", "success");
+        if (url && state.autoSync) {
+          scheduleAutoCloudPush(300);
+        }
       });
+
+      if (typeof document.addEventListener === "function") {
+        document.addEventListener("visibilitychange", () => {
+          if (document.visibilityState === "hidden" && autoPushTimer && state.session.loggedIn && state.autoSync) {
+            cloudPush({ silent: true, keepalive: true });
+          }
+        });
+      }
+      if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+        window.addEventListener("pagehide", () => {
+          if (autoPushTimer && state.session.loggedIn && state.autoSync) {
+            cloudPush({ silent: true, keepalive: true });
+          }
+        });
+      }
 
       document.getElementById("btn-cloud-push").addEventListener("click", () => {
         const inputVal = document.getElementById("sync-webhook-input").value.trim();
